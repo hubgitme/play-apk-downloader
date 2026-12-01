@@ -12,7 +12,9 @@ import re
 import sys
 from urllib.parse import parse_qs, urlparse
 
-PACKAGE_RE = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$")
+PACKAGE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$")
+# NOTE: uppercase letters are allowed — some real Play ids use them
+# (e.g. com.MahsaNet.MahsaNG). The id is used exactly as given.
 
 
 def extract(raw: str) -> str:
