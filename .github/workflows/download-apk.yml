@@ -102,12 +102,16 @@ jobs:
         run: |
           pip install -q "gplaydl==$GPLAYDL_VERSION"
           # Anonymous token from Aurora Store dispenser, no Google account.
-          # Retry 3x: the dispenser sometimes rejects a device profile.
-          for i in 1 2 3; do
-            gplaydl auth --arch "$ARCH" && break || sleep 10
+          # Retry 5x with 30s gaps: the shared dispenser often rejects
+          # every profile on GitHub runner IPs for a while, then works.
+          for i in 1 2 3 4 5; do
+            gplaydl auth --arch "$ARCH" && break || sleep 30
           done
           mkdir -p play-apks
-          ARGS=(download "$PACKAGE" -a "$ARCH" -o play-apks --no-extras)
+          # NOTE: gplaydl 2.1.0 has NO --no-extras flag (passing it fails
+          # the download with "No such option"). Splits are wanted — the
+          # pick step merges them — and OBB is opt-in, so plain download.
+          ARGS=(download "$PACKAGE" -a "$ARCH" -o play-apks)
           if [ -n "${{ inputs.version_code }}" ]; then
             ARGS+=(-v "${{ inputs.version_code }}")
           fi
@@ -143,6 +147,16 @@ jobs:
         run: |
           set -e
           mkdir -p out
+          # APKPure sometimes returns a .xapk bundle (a zip of split APKs)
+          # instead of a plain .apk — unpack it so the APKs inside count.
+          for XAPK in apkpure-apks/*.xapk; do
+            [ -e "$XAPK" ] || continue
+            echo "Unpacking XAPK bundle: $XAPK"
+            mkdir -p apkpure-xapk
+            unzip -o -q "$XAPK" -d apkpure-xapk '*.apk'
+            mv apkpure-xapk/*.apk apkpure-apks/ 2>/dev/null || true
+            rm -f "$XAPK"
+          done
           PLAY_COUNT="$(ls play-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
           PURE_COUNT="$(ls apkpure-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
           if [ "$PLAY_COUNT" = "1" ]; then
@@ -154,10 +168,15 @@ jobs:
             bash scripts/merge_and_sign.sh play-apks out/final.apk
             cp play-apks/*.apk out/ 2>/dev/null || true
             echo "merged=true" >> "$GITHUB_OUTPUT"
-          elif [ "$PURE_COUNT" -ge 1 ]; then
+          elif [ "$PURE_COUNT" = "1" ]; then
             echo "Using APKPure APK (single file, original signature)."
             cp apkpure-apks/*.apk out/final.apk
             echo "merged=false" >> "$GITHUB_OUTPUT"
+          elif [ "$PURE_COUNT" -gt 1 ]; then
+            echo "APKPure returned $PURE_COUNT split APKs (from XAPK), merging into one APK..."
+            bash scripts/merge_and_sign.sh apkpure-apks out/final.apk
+            cp apkpure-apks/*.apk out/ 2>/dev/null || true
+            echo "merged=true" >> "$GITHUB_OUTPUT"
           else
             echo "::error::No APK downloaded from Play or APKPure. Check the run log: Play needs a working Aurora token, APKPure needs the app to exist there."
             exit 1
