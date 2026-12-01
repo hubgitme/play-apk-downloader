@@ -50,7 +50,7 @@ jobs:
     outputs:
       package: ${{ steps.parse.outputs.package }}
       version: ${{ steps.verify.outputs.version }}
-      apk_name: ${{ steps.final.outputs.apk_name }}
+      apk_name: ${{ steps.verify.outputs.apk_name }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -193,7 +193,7 @@ jobs:
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ steps.final.outputs.apk_name }}
+          name: ${{ steps.verify.outputs.apk_name }}
           path: out/
           if-no-files-found: error
           retention-days: 90
@@ -211,4 +211,4 @@ jobs:
             Source: ${{ inputs.source }} (Play first, APKPure fallback)
             Merged from splits: ${{ steps.final.outputs.merged }}
             See manifest.json for SHA-256 and signer.
-          files: out/${{ steps.final.outputs.apk_name }}
+          files: out/${{ steps.verify.outputs.apk_name }}
