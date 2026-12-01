@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+out/
+play-apks/
+apkpure-apks/
+tools/
+*.apk
+*.keystore
+debug.keystore
+merged-unsigned.apk
+manifest.json
+package.txt
