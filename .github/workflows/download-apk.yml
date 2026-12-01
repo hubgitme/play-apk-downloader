@@ -109,11 +109,12 @@ jobs:
 
       - name: Download from APKPure (apkeep, fallback)
         id: apkpure
-        # NOTE: use .conclusion, not .outcome — the Play step has
-        # continue-on-error, so a failed Play step reports outcome=success
-        # and the fallback would never run (it was silently skipped in
-        # one run). conclusion is the raw result before continue-on-error.
-        if: steps.play.conclusion != 'success' && inputs.source != 'play'
+        # NOTE: use .outcome here, NOT .conclusion. Proven live in runs
+        # 14-19: a Play step that fails with continue-on-error reports
+        # outcome=failure (raw result) but conclusion=success (after
+        # continue-on-error). Using .conclusion skipped the fallback
+        # in all 6 runs; .outcome is what gates the fallback.
+        if: steps.play.outcome != 'success' && inputs.source != 'play'
         continue-on-error: true
         env:
           ARCH: ${{ inputs.arch }}
@@ -138,7 +139,7 @@ jobs:
 
       - name: Download from F-Droid (apkeep, third mirror)
         id: fdroid
-        if: steps.play.conclusion != 'success' && inputs.source != 'play'
+        if: steps.play.outcome != 'success' && inputs.source != 'play'
         continue-on-error: true
         run: |
           # Third mirror, FOSS apps only — APKPure alone is not enough
