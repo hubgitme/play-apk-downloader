@@ -1,8 +1,11 @@
 name: Download APK from Google Play
 
-# لینک پلی‌استور می‌دی، APK سالم و قابل‌نصب برای arm64-v8a می‌گیری.
+# لینک پلی‌استور می‌دی، APK سالم و قابل‌نصب می‌گیری.
 # اجرا: تب Actions → همین ورک‌فلو → Run workflow → لینک را بده.
 # خروجی: Artifact (یک APK تکی) + manifest.json با نسخه، SHA-256 و امضاکننده.
+# منابع، به ترتیب: Google Play (gplaydl) → APKPure (apkeep) → F-Droid (apkeep)
+#   → تلاش دوبارهٔ Google Play. اگر APK فقط armeabi-v7a داشت، با همان
+#   ABI واقعی (نه arm64) قبول می‌شود و اسم فایل هم ABI واقعی را می‌گوید.
 
 on:
   workflow_dispatch:
@@ -97,30 +100,20 @@ jobs:
         id: play
         if: inputs.source != 'apkpure'
         continue-on-error: true
-        env:
-          ARCH: ${{ inputs.arch }}
         run: |
           pip install -q "gplaydl==$GPLAYDL_VERSION"
-          # Anonymous token from Aurora Store dispenser, no Google account.
-          # Retry 5x with 30s gaps: the shared dispenser often rejects
-          # every profile on GitHub runner IPs for a while, then works.
-          for i in 1 2 3 4 5; do
-            gplaydl auth --arch "$ARCH" && break || sleep 30
-          done
-          mkdir -p play-apks
-          # NOTE: gplaydl 2.1.0 has NO --no-extras flag (passing it fails
-          # the download with "No such option"). Splits are wanted — the
-          # pick step merges them — and OBB is opt-in, so plain download.
-          ARGS=(download "$PACKAGE" -a "$ARCH" -o play-apks)
-          if [ -n "${{ inputs.version_code }}" ]; then
-            ARGS+=(-v "${{ inputs.version_code }}")
-          fi
-          gplaydl "${ARGS[@]}"
+          # Auth + download live in scripts/play_download.sh so the retry
+          # step below can run the exact same logic a second time.
+          bash scripts/play_download.sh "$PACKAGE" "${{ inputs.arch }}" play-apks "${{ inputs.version_code }}"
           echo "Play files:"; ls -lh play-apks/
 
       - name: Download from APKPure (apkeep, fallback)
         id: apkpure
-        if: steps.play.outcome != 'success' && inputs.source != 'play'
+        # NOTE: use .conclusion, not .outcome — the Play step has
+        # continue-on-error, so a failed Play step reports outcome=success
+        # and the fallback would never run (it was silently skipped in
+        # one run). conclusion is the raw result before continue-on-error.
+        if: steps.play.conclusion != 'success' && inputs.source != 'play'
         continue-on-error: true
         env:
           ARCH: ${{ inputs.arch }}
@@ -140,10 +133,55 @@ jobs:
           mkdir -p apkpure-apks
           ./apkeep -a "$PACKAGE" -d apk-pure \
             -o "acknowledge_dangers=true,arch=$APKEEP_ARCH" ./apkpure-apks
+          echo "APKPURE RESULT: $(ls apkpure-apks/*.apk apkpure-apks/*.xapk 2>/dev/null | wc -l | tr -d ' ') file(s) in apkpure-apks/"
           echo "APKPure files:"; ls -lh apkpure-apks/
+
+      - name: Download from F-Droid (apkeep, third mirror)
+        id: fdroid
+        if: steps.play.conclusion != 'success' && inputs.source != 'play'
+        continue-on-error: true
+        run: |
+          # Third mirror, FOSS apps only — APKPure alone is not enough
+          # (e.g. com.evozi.injector is not listed there at all). apkeep
+          # fetches by package id. F-Droid builds may be signed by
+          # F-Droid rather than the Play signer; the verify step records
+          # the actual signer in manifest.json, so it stays visible.
+          if [ -x ./apkeep ]; then
+            echo "Reusing apkeep binary from the APKPure step."
+          else
+            curl -sSL -o apkeep \
+              "https://github.com/EFForg/apkeep/releases/download/$APKEEP_VERSION/apkeep-x86_64-unknown-linux-gnu"
+            chmod +x apkeep
+          fi
+          mkdir -p fdroid-apks
+          ./apkeep -a "$PACKAGE" -d f-droid ./fdroid-apks || true
+          echo "FDROID RESULT: $(ls fdroid-apks/*.apk 2>/dev/null | wc -l | tr -d ' ') file(s) in fdroid-apks/"
+          echo "F-Droid files:"; ls -lh fdroid-apks/
+
+      - name: Download from Google Play, retry (gplaydl)
+        id: play2
+        if: inputs.source != 'apkpure'
+        continue-on-error: true
+        run: |
+          # Second Play attempt: the anonymous token is flaky OVER TIME —
+          # it failed completely in one run and worked minutes later. Only
+          # runs when no source has delivered anything yet.
+          if ls play-apks/*.apk apkpure-apks/*.apk apkpure-apks/*.xapk fdroid-apks/*.apk 2>/dev/null | grep -q .; then
+            echo "PLAY RETRY: already have APK file(s), skipping."
+            exit 0
+          fi
+          echo "PLAY RETRY: no APK yet — trying Google Play once more."
+          pip install -q "gplaydl==$GPLAYDL_VERSION"
+          bash scripts/play_download.sh "$PACKAGE" "${{ inputs.arch }}" play-apks "${{ inputs.version_code }}"
+          echo "Play files:"; ls -lh play-apks/
 
       - name: Pick the final single APK
         id: final
+        env:
+          PLAY_OUTCOME: ${{ steps.play.outcome }}
+          PURE_OUTCOME: ${{ steps.apkpure.outcome }}
+          FDROID_OUTCOME: ${{ steps.fdroid.outcome }}
+          PLAY2_OUTCOME: ${{ steps.play2.outcome }}
         run: |
           set -e
           mkdir -p out
@@ -159,26 +197,44 @@ jobs:
           done
           PLAY_COUNT="$(ls play-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
           PURE_COUNT="$(ls apkpure-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
+          FDROID_COUNT="$(ls fdroid-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
+          echo "Counts — Play: $PLAY_COUNT, APKPure: $PURE_COUNT, F-Droid: $FDROID_COUNT"
           if [ "$PLAY_COUNT" = "1" ]; then
             echo "Play returned a single APK, using it as-is (original signature)."
             cp play-apks/*.apk out/final.apk
             echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "source=play" >> "$GITHUB_OUTPUT"
           elif [ "$PLAY_COUNT" -gt 1 ]; then
             echo "Play returned $PLAY_COUNT splits, merging into one APK..."
             bash scripts/merge_and_sign.sh play-apks out/final.apk
             cp play-apks/*.apk out/ 2>/dev/null || true
             echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "source=play" >> "$GITHUB_OUTPUT"
           elif [ "$PURE_COUNT" = "1" ]; then
             echo "Using APKPure APK (single file, original signature)."
             cp apkpure-apks/*.apk out/final.apk
             echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "source=apkpure" >> "$GITHUB_OUTPUT"
           elif [ "$PURE_COUNT" -gt 1 ]; then
             echo "APKPure returned $PURE_COUNT split APKs (from XAPK), merging into one APK..."
             bash scripts/merge_and_sign.sh apkpure-apks out/final.apk
             cp apkpure-apks/*.apk out/ 2>/dev/null || true
             echo "merged=true" >> "$GITHUB_OUTPUT"
+            echo "source=apkpure" >> "$GITHUB_OUTPUT"
+          elif [ "$FDROID_COUNT" -ge 1 ]; then
+            echo "Using F-Droid APK (FOSS build; may be signed by F-Droid, not the Play signer)."
+            cp "$(ls fdroid-apks/*.apk | head -n 1)" out/final.apk
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            echo "source=fdroid" >> "$GITHUB_OUTPUT"
           else
-            echo "::error::No APK downloaded from Play or APKPure. Check the run log: Play needs a working Aurora token, APKPure needs the app to exist there."
+            {
+              echo "::error::No APK downloaded from any source."
+              echo "Play (first try): outcome=$PLAY_OUTCOME, APK files in play-apks: $PLAY_COUNT"
+              echo "APKPure: outcome=$PURE_OUTCOME, APK files in apkpure-apks: $PURE_COUNT"
+              echo "F-Droid: outcome=$FDROID_OUTCOME, APK files in fdroid-apks: $FDROID_COUNT"
+              echo "Play (retry): outcome=$PLAY2_OUTCOME"
+              echo "Play needs a working anonymous Aurora token (it is flaky — retry later); APKPure/F-Droid need the app listed there."
+            } >&2
             exit 1
           fi
           ls -lh out/
@@ -191,16 +247,31 @@ jobs:
             --apk out/final.apk --package "$PACKAGE" \
             --arch "${{ inputs.arch }}" --out out/manifest.json
           VERSION="$(python3 -c "import json; print(json.load(open('out/manifest.json'))['version_name'])")"
+          ACTUAL_ABI="$(python3 -c "import json; print(json.load(open('out/manifest.json'))['abi'])")"
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          APK_NAME="${PACKAGE}-${VERSION}-${{ inputs.arch }}.apk"
+          echo "abi_actual=$ACTUAL_ABI" >> "$GITHUB_OUTPUT"
+          # The artifact is named with the ABI it REALLY has, so an app
+          # with no arm64 build ships as ...-armeabi-v7a.apk, not as a
+          # mislabelled ...-arm64.apk.
+          APK_NAME="${PACKAGE}-${VERSION}-${ACTUAL_ABI}.apk"
           cp out/final.apk "out/$APK_NAME"
           echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          case "${{ inputs.arch }}" in
+            arm64) EXPECTED_ABI="arm64-v8a" ;;
+            armv7) EXPECTED_ABI="armeabi-v7a" ;;
+            x86_64) EXPECTED_ABI="x86_64" ;;
+          esac
           {
             echo "## APK downloaded ✅"
             echo ""
             echo "- **Package:** \`$PACKAGE\`"
             echo "- **Version:** \`$VERSION\`"
-            echo "- **Arch:** \`${{ inputs.arch }}\`"
+            echo "- **Arch requested:** \`${{ inputs.arch }}\`"
+            echo "- **ABI in APK:** \`$ACTUAL_ABI\`"
+            if [ "$ACTUAL_ABI" != "$EXPECTED_ABI" ]; then
+              echo "- **⚠️ No $EXPECTED_ABI build published:** this APK's native code is $ACTUAL_ABI only (still installs on ${{ inputs.arch }} phones)"
+            fi
+            echo "- **Source:** \`${{ steps.final.outputs.source }}\`"
             echo "- **Merged from splits:** \`${{ steps.final.outputs.merged }}\` (merged = re-signed with debug key, no Play updates)"
             echo "- **File:** \`$APK_NAME\`"
             echo ""
@@ -227,7 +298,8 @@ jobs:
             Package: ${{ steps.parse.outputs.package }}
             Version: ${{ steps.verify.outputs.version }}
             Arch: ${{ inputs.arch }}
-            Source: ${{ inputs.source }} (Play first, APKPure fallback)
+            ABI in APK: ${{ steps.verify.outputs.abi_actual }}
+            Source: ${{ steps.final.outputs.source }} (Play → APKPure → F-Droid → Play retry)
             Merged from splits: ${{ steps.final.outputs.merged }}
             See manifest.json for SHA-256 and signer.
           files: out/${{ steps.verify.outputs.apk_name }}
