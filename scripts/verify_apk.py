@@ -4,7 +4,12 @@
 Checks (all must pass, otherwise exit != 0):
   * file exists, non-empty, valid ZIP (zip test)
   * manifest package == expected package
-  * native libs contain the expected ABI (arm64-v8a / armeabi-v7a / x86_64)
+  * native libs: the requested ABI is preferred, but an APK whose only
+    native code is armeabi-v7a is still accepted for an arm64 request
+    (it installs on arm64 phones in 32-bit mode) — it is labelled with
+    its real ABI instead of failing. Code that cannot run on the target
+    at all (x86 libs for ARM, arm64-only libs for a 32-bit request)
+    still fails.
   * APK Signature Scheme v2 or v3 present (androguard)
   * `apksigner verify` passes, when apksigner is available
 
@@ -24,6 +29,30 @@ ABI_BY_ARCH = {
     "armv7": "armeabi-v7a",
     "x86_64": "x86_64",
 }
+
+
+def resolve_abi(expected_abi: str, abis: list[str]) -> tuple[str, str | None, str | None]:
+    """Pick the ABI the artifact actually has.
+
+    Returns (actual_abi, warning, error). The run must NOT fail just
+    because the app ships no build for the requested ABI: a 64-bit
+    phone runs 32-bit ARM code, so an armeabi-v7a-only APK is still
+    installable on arm64 — but it is NOT an arm64 build, so it is
+    labelled with its real ABI instead of failing (MahsaNet is such
+    an app). Anything that cannot run on the target at all (x86 code
+    for an ARM phone, arm64-only code for a 32-bit phone) still fails.
+    """
+    if expected_abi in abis:
+        return expected_abi, None, None
+    if not abis:
+        return expected_abi, "APK has no native libs (pure Java/Kotlin); ABI check skipped", None
+    if expected_abi == "arm64-v8a" and "armeabi-v7a" in abis:
+        return "armeabi-v7a", (
+            "APK has no arm64 build; it contains only armeabi-v7a native libs "
+            "(installs on arm64 phones in 32-bit mode)"), None
+    return expected_abi, None, (
+        f"expected ABI {expected_abi} not in APK; found libs: {abis} — "
+        "no build for this ABI exists")
 
 
 def sha256_of(path: str) -> str:
@@ -61,8 +90,11 @@ def main() -> int:
         names = z.namelist()
         abis = sorted({n.split("/")[1] for n in names
                        if n.startswith("lib/") and len(n.split("/")) > 2})
-    if expected_abi not in abis:
-        errors.append(f"expected ABI {expected_abi} not in APK; found libs: {abis or 'none'}")
+    actual_abi, abi_warning, abi_error = resolve_abi(expected_abi, abis)
+    if abi_warning:
+        warnings.append(abi_warning)
+    if abi_error:
+        errors.append(abi_error)
     if len(abis) > 1:
         warnings.append(f"APK contains several ABIs: {abis}")
 
@@ -119,7 +151,8 @@ def main() -> int:
         "min_sdk": a.get_min_sdk_version(),
         "target_sdk": a.get_target_sdk_version(),
         "arch": args.arch,
-        "abi": expected_abi,
+        "abi": actual_abi,
+        "abi_requested": expected_abi,
         "abis_in_apk": abis,
         "size_bytes": size,
         "sha256": sha256_of(args.apk),
@@ -136,7 +169,7 @@ def main() -> int:
     print(f"package:      {pkg}  (expected {args.package})")
     print(f"version:      {version_name}  (code {version_code})")
     print(f"min/target:   {manifest['min_sdk']} / {manifest['target_sdk']}")
-    print(f"ABIs in APK:  {abis}")
+    print(f"ABIs in APK:  {abis}  (requested {expected_abi}, artifact ABI {actual_abi})")
     print(f"size:         {size / 1024 / 1024:.1f} MB")
     print(f"sha256:       {manifest['sha256']}")
     print(f"signed v2/v3: {signed_v2} / {signed_v3}   apksigner: {apksigner_ok}")
