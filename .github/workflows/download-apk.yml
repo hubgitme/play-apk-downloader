@@ -66,14 +66,22 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Set up Android SDK build-tools (apksigner)
-        uses: android-actions/setup-android@v3
-
-      - name: Install build-tools 34.0.0
+      - name: Install Android build-tools 34.0.0 (apksigner)
+        # NOTE: do NOT use android-actions/setup-android — v3 tries to
+        # install the obsolete SDK package "tools" and fails on current
+        # runners (sdkmanager exit 1). The runner already ships an SDK
+        # with cmdline-tools; install only build-tools directly.
         run: |
-          yes | sdkmanager --licenses >/dev/null 2>&1 || true
-          sdkmanager "build-tools;34.0.0"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -x "$SDKMANAGER" ]; then
+            SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -maxdepth 2 -name sdkmanager -type f | head -n 1)"
+          fi
+          echo "sdkmanager: $SDKMANAGER"
+          yes | "$SDKMANAGER" --licenses >/dev/null 2>&1 || true
+          "$SDKMANAGER" "build-tools;34.0.0"
           echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" --version
 
       - name: Parse Play link
         id: parse
@@ -171,11 +179,11 @@ jobs:
           {
             echo "## APK downloaded ✅"
             echo ""
-            echo "- **Package:** \`$PACKAGE\`"
-            echo "- **Version:** \`$VERSION\`"
-            echo "- **Arch:** \`${{ inputs.arch }}\`"
-            echo "- **Merged from splits:** \`${{ steps.final.outputs.merged }}\` (merged = re-signed with debug key, no Play updates)"
-            echo "- **File:** \`$APK_NAME\`"
+            echo "- **Package:** `$PACKAGE`"
+            echo "- **Version:** `$VERSION`"
+            echo "- **Arch:** `${{ inputs.arch }}`"
+            echo "- **Merged from splits:** `${{ steps.final.outputs.merged }}` (merged = re-signed with debug key, no Play updates)"
+            echo "- **File:** `$APK_NAME`"
             echo ""
             echo '```json'
             cat out/manifest.json
