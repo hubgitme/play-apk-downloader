@@ -1,0 +1,206 @@
+name: Download APK from Google Play
+
+# لینک پلی‌استور می‌دی، APK سالم و قابل‌نصب برای arm64-v8a می‌گیری.
+# اجرا: تب Actions → همین ورک‌فلو → Run workflow → لینک را بده.
+# خروجی: Artifact (یک APK تکی) + manifest.json با نسخه، SHA-256 و امضاکننده.
+
+on:
+  workflow_dispatch:
+    inputs:
+      play_url:
+        description: "Google Play link or package id (e.g. https://play.google.com/store/apps/details?id=com.facebook.aura)"
+        required: true
+        default: "https://play.google.com/store/apps/details?id=com.facebook.aura"
+        type: string
+      arch:
+        description: "Target architecture"
+        required: true
+        default: "arm64"
+        type: choice
+        options: [arm64, armv7, x86_64]
+      source:
+        description: "Download source (auto = Play first, APKPure fallback)"
+        required: true
+        default: "auto"
+        type: choice
+        options: [auto, play, apkpure]
+      version_code:
+        description: "Specific Play version code (optional, Play only; empty = latest)"
+        required: false
+        default: ""
+        type: string
+      create_release:
+        description: "Also publish a GitHub Release with the APK"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  GPLAYDL_VERSION: "2.1.0" # pinned on purpose: 2.1.7 auth fails, 4.x needs your own Google account
+  APKEEP_VERSION: "1.1.0"
+  APKEDITOR_VERSION: "1.4.9"
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      package: ${{ steps.parse.outputs.package }}
+      version: ${{ steps.verify.outputs.version }}
+      apk_name: ${{ steps.final.outputs.apk_name }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Set up Java 17 (for APKEditor merge)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK build-tools (apksigner)
+        uses: android-actions/setup-android@v3
+
+      - name: Install build-tools 34.0.0
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager "build-tools;34.0.0"
+          echo "$ANDROID_HOME/build-tools/34.0.0" >> "$GITHUB_PATH"
+
+      - name: Parse Play link
+        id: parse
+        run: |
+          python3 scripts/parse_play_url.py \
+            --input "${{ inputs.play_url }}" --out package.txt
+          PACKAGE="$(cat package.txt)"
+          echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
+          echo "PACKAGE=$PACKAGE" >> "$GITHUB_ENV"
+          echo "Package: $PACKAGE"
+
+      - name: Download from Google Play (gplaydl, anonymous)
+        id: play
+        if: inputs.source != 'apkpure'
+        continue-on-error: true
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          pip install -q "gplaydl==$GPLAYDL_VERSION"
+          # Anonymous token from Aurora Store dispenser, no Google account.
+          # Retry 3x: the dispenser sometimes rejects a device profile.
+          for i in 1 2 3; do
+            gplaydl auth --arch "$ARCH" && break || sleep 10
+          done
+          mkdir -p play-apks
+          ARGS=(download "$PACKAGE" -a "$ARCH" -o play-apks --no-extras)
+          if [ -n "${{ inputs.version_code }}" ]; then
+            ARGS+=(-v "${{ inputs.version_code }}")
+          fi
+          gplaydl "${ARGS[@]}"
+          echo "Play files:"; ls -lh play-apks/
+
+      - name: Download from APKPure (apkeep, fallback)
+        id: apkpure
+        if: steps.play.outcome != 'success' && inputs.source != 'play'
+        continue-on-error: true
+        env:
+          ARCH: ${{ inputs.arch }}
+        run: |
+          # APKPure is a mirror, not Play itself. EFF warns it has been
+          # found modifying some apps; the verify step below checks the
+          # signer, so a re-signed/tampered APK fails the run.
+          # Only used when Play fails (or source=apkpure).
+          case "$ARCH" in
+            arm64) APKEEP_ARCH="arm64-v8a" ;;
+            armv7) APKEEP_ARCH="armeabi-v7a" ;;
+            x86_64) APKEEP_ARCH="x86_64" ;;
+          esac
+          curl -sSL -o apkeep \
+            "https://github.com/EFForg/apkeep/releases/download/$APKEEP_VERSION/apkeep-x86_64-unknown-linux-gnu"
+          chmod +x apkeep
+          mkdir -p apkpure-apks
+          ./apkeep -a "$PACKAGE" -d apk-pure \
+            -o "acknowledge_dangers=true,arch=$APKEEP_ARCH" ./apkpure-apks
+          echo "APKPure files:"; ls -lh apkpure-apks/
+
+      - name: Pick the final single APK
+        id: final
+        run: |
+          set -e
+          mkdir -p out
+          PLAY_COUNT="$(ls play-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
+          PURE_COUNT="$(ls apkpure-apks/*.apk 2>/dev/null | wc -l | tr -d ' ')"
+          if [ "$PLAY_COUNT" = "1" ]; then
+            echo "Play returned a single APK, using it as-is (original signature)."
+            cp play-apks/*.apk out/final.apk
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+          elif [ "$PLAY_COUNT" -gt 1 ]; then
+            echo "Play returned $PLAY_COUNT splits, merging into one APK..."
+            bash scripts/merge_and_sign.sh play-apks out/final.apk
+            cp play-apks/*.apk out/ 2>/dev/null || true
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          elif [ "$PURE_COUNT" -ge 1 ]; then
+            echo "Using APKPure APK (single file, original signature)."
+            cp apkpure-apks/*.apk out/final.apk
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::No APK downloaded from Play or APKPure. Check the run log: Play needs a working Aurora token, APKPure needs the app to exist there."
+            exit 1
+          fi
+          ls -lh out/
+
+      - name: Verify APK (package, ABI, signature)
+        id: verify
+        run: |
+          pip install -q androguard
+          python3 scripts/verify_apk.py \
+            --apk out/final.apk --package "$PACKAGE" \
+            --arch "${{ inputs.arch }}" --out out/manifest.json
+          VERSION="$(python3 -c "import json; print(json.load(open('out/manifest.json'))['version_name'])")"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          APK_NAME="${PACKAGE}-${VERSION}-${{ inputs.arch }}.apk"
+          cp out/final.apk "out/$APK_NAME"
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          {
+            echo "## APK downloaded ✅"
+            echo ""
+            echo "- **Package:** \`$PACKAGE\`"
+            echo "- **Version:** \`$VERSION\`"
+            echo "- **Arch:** \`${{ inputs.arch }}\`"
+            echo "- **Merged from splits:** \`${{ steps.final.outputs.merged }}\` (merged = re-signed with debug key, no Play updates)"
+            echo "- **File:** \`$APK_NAME\`"
+            echo ""
+            echo '```json'
+            cat out/manifest.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.final.outputs.apk_name }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Publish Release
+        if: inputs.create_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: apk-${{ steps.parse.outputs.package }}-${{ steps.verify.outputs.version }}-${{ github.run_number }}
+          name: ${{ steps.parse.outputs.package }} ${{ steps.verify.outputs.version }} (${{ inputs.arch }})
+          body: |
+            Package: ${{ steps.parse.outputs.package }}
+            Version: ${{ steps.verify.outputs.version }}
+            Arch: ${{ inputs.arch }}
+            Source: ${{ inputs.source }} (Play first, APKPure fallback)
+            Merged from splits: ${{ steps.final.outputs.merged }}
+            See manifest.json for SHA-256 and signer.
+          files: out/${{ steps.final.outputs.apk_name }}
