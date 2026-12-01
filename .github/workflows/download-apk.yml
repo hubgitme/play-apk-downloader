@@ -179,11 +179,11 @@ jobs:
           {
             echo "## APK downloaded ✅"
             echo ""
-            echo "- **Package:** `$PACKAGE`"
-            echo "- **Version:** `$VERSION`"
-            echo "- **Arch:** `${{ inputs.arch }}`"
-            echo "- **Merged from splits:** `${{ steps.final.outputs.merged }}` (merged = re-signed with debug key, no Play updates)"
-            echo "- **File:** `$APK_NAME`"
+            echo "- **Package:** \`$PACKAGE\`"
+            echo "- **Version:** \`$VERSION\`"
+            echo "- **Arch:** \`${{ inputs.arch }}\`"
+            echo "- **Merged from splits:** \`${{ steps.final.outputs.merged }}\` (merged = re-signed with debug key, no Play updates)"
+            echo "- **File:** \`$APK_NAME\`"
             echo ""
             echo '```json'
             cat out/manifest.json
